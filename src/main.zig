@@ -155,8 +155,8 @@ pub fn main(init: std.process.Init) !void {
     }
 
     var gpa: std.heap.DebugAllocator(.{
-        .never_unmap = builtin.mode == .Debug,
-        .retain_metadata = builtin.mode == .Debug,
+        .never_unmap = builtin.mode == .debug,
+        .retain_metadata = builtin.mode == .debug,
     }) = .init;
     defer if (gpa.deinit() == .leak) std.log.err("attention please, memory has been leaked!", .{});
 
@@ -334,7 +334,7 @@ pub fn main(init: std.process.Init) !void {
 
         const username_line = reader.takeDelimiterInclusive('\n') catch break :read_save_file;
 
-        if (std.mem.containsAtLeastScalar2(u8, username_line, '-', 1)) read_username: {
+        if (std.mem.containsAtLeastScalar(u8, username_line, '-', 1)) read_username: {
             var iterator = std.mem.splitScalar(u8, username_line[0..(username_line.len - 1)], '-');
             if (iterator.next() == null) break :read_username; // Would be index
 
@@ -556,8 +556,8 @@ pub fn main(init: std.process.Init) !void {
         null,
         state.buffer.fg,
         state.buffer.bg,
-        &updateClock,
-        &calculateClockTimeout,
+        if (state.config.clock != null) &updateClock else null,
+        if (state.config.clock != null) &calculateClockTimeout else null,
     );
     defer state.clock_label.deinit();
 
@@ -581,9 +581,10 @@ pub fn main(init: std.process.Init) !void {
         switch (state.config.bigclock) {
             .none, .en => .en,
             .fa => .fa,
+            .ar => .ar,
         },
-        &updateBigClock,
-        &calculateBigClockTimeout,
+        if (state.config.bigclock != .none) &updateBigClock else null,
+        if (state.config.bigclock != .none) &calculateBigClockTimeout else null,
     );
     defer state.bigclock_label.deinit();
 
@@ -1148,7 +1149,7 @@ pub fn main(init: std.process.Init) !void {
     // Skip if autologin is active to prevent overriding autologin session
     var default_input = state.config.default_input;
 
-    const min_session_index = state.session.label.list.items.len - 1;
+    const min_session_index = if (state.session.label.list.items.len == 0) 0 else state.session.label.list.items.len - 1;
 
     if (state.config.save_file_dir != null and !state.is_autologin) {
         if (state.login_text) |box| {
@@ -1241,8 +1242,8 @@ pub fn main(init: std.process.Init) !void {
     var iter = custom.binds.iterator();
     while (iter.next()) |i| {
         var concat = try std.mem.concat(state.allocator, u8, &[_][]const u8{ i.key_ptr.*, " ", i.value_ptr.name });
-        inline for (@typeInfo(Lang).@"struct".fields) |lang_key| {
-            const new = try std.mem.replaceOwned(u8, state.allocator, concat, "$" ++ lang_key.name, @field(state.lang, lang_key.name));
+        inline for (@typeInfo(Lang).@"struct".field_names) |lang_key| {
+            const new = try std.mem.replaceOwned(u8, state.allocator, concat, "$" ++ lang_key, @field(state.lang, lang_key));
             state.allocator.free(concat);
             concat = new;
         }
@@ -1864,6 +1865,7 @@ fn updateClock(self: *Label, ptr: *anyopaque) !void {
 
         if (clock_str.len == 0) {
             self.update_fn = null;
+            self.calculate_timeout_fn = null;
             try state.info_line.addMessage(
                 state.lang.err_clock_too_long,
                 state.config.error_bg,
@@ -1952,7 +1954,7 @@ fn updateBigClock(self: *BigLabel, ptr: *anyopaque) !void {
     const time = try interop.getTimeOfDay();
     const animate_time = @divTrunc(time.microseconds, 500_000);
     const separator = if (state.animate and animate_time != 0) " " else ":";
-    const format = try std.fmt.bufPrintZ(
+    const format = try std.fmt.bufPrintSentinel(
         &state.bigclock_format_buf,
         "{s}{s}{s}{s}{s}{s}",
         .{
@@ -1961,8 +1963,9 @@ fn updateBigClock(self: *BigLabel, ptr: *anyopaque) !void {
             "%M",
             if (state.config.bigclock_seconds) separator else "",
             if (state.config.bigclock_seconds) "%S" else "",
-            if (state.config.bigclock_12hr) "%P" else "",
+            if (state.config.bigclock_12hr) "%p" else "",
         },
+        0,
     );
 
     const clock_str = interop.timeAsString(state.io, &state.bigclock_buf, format);

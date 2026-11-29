@@ -79,7 +79,7 @@ pub fn authenticate(
     const tty_str = try std.fmt.bufPrint(&tty_buffer, "{d}", .{options.tty});
 
     var pam_tty_buffer: [6]u8 = undefined;
-    const pam_tty_str = try std.fmt.bufPrintZ(&pam_tty_buffer, "tty{d}", .{options.tty});
+    const pam_tty_str = try std.fmt.bufPrintSentinel(&pam_tty_buffer, "tty{d}", .{options.tty}, 0);
 
     // Set the XDG environment variables
     try log_file.info(io, "auth/env", "setting xdg environment variables", .{});
@@ -269,7 +269,7 @@ fn startSession(
     // Reset the XDG environment variables
     try log_file.info(io, "auth/env", "resetting xdg environment variables", .{});
     try setXdgEnv(allocator, tty_str, current_environment);
-    try setXdgRuntimeDir(allocator, io);
+    try setXdgRuntimeDir(allocator, io, log_file);
 
     // Set the PAM variables
     const pam_env_vars: ?[*:null]?[*:0]u8 = interop.pam.pam_getenvlist(handle);
@@ -284,7 +284,7 @@ fn startSession(
         }
     }
 
-    const home_z = try allocator.dupeZ(u8, user_entry.home.?);
+    const home_z = try allocator.dupeSentinel(u8, user_entry.home.?, 0);
     defer allocator.free(home_z);
 
     // Change to the user's home directory
@@ -339,16 +339,27 @@ fn setXdgEnv(allocator: std.mem.Allocator, tty_str: []u8, environment: Environme
     try interop.setEnvironmentVariable(allocator, "XDG_VTNR", tty_str, false);
 }
 
-fn setXdgRuntimeDir(allocator: std.mem.Allocator, io: std.Io) !void {
-    // The "/run/user/%d" directory is not available on some operating systems,
-    // like FreeBSD and Alpine
+fn setXdgRuntimeDir(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    log_file: *LogFile,
+) !void {
     const uid = std.posix.system.getuid();
     var uid_buffer: [32]u8 = undefined; // No UID can be larger than this
     const uid_str = try std.fmt.bufPrint(&uid_buffer, "/run/user/{d}", .{uid});
 
+    // The "/run/user/%d" directory is not available on some operating systems,
+    // like FreeBSD and Alpine, or may not be accessible. In that case, leave
+    // XDG_RUNTIME_DIR alone so that PAM can provide it (e.g. pam_xdg)
     var xdg_dir = std.Io.Dir.openDirAbsolute(io, uid_str, .{}) catch |err| {
-        if (err == error.FileNotFound) return;
-        return err;
+        if (err != error.FileNotFound and err != error.AccessDenied) return err;
+        try log_file.info(
+            io,
+            "auth/env",
+            "can't open {s}: {s}",
+            .{ uid_str, @errorName(err) },
+        );
+        return;
     };
     xdg_dir.close(io);
 
@@ -389,7 +400,7 @@ fn loginConv(
     for (0..message_count) |i| set_credentials: {
         switch (messages[i].?.msg_style) {
             interop.pam.PAM_PROMPT_ECHO_ON => {
-                username = allocator.dupeZ(u8, data.username) catch {
+                username = allocator.dupeSentinel(u8, data.username, 0) catch {
                     status = interop.pam.PAM_BUF_ERR;
                     break :set_credentials;
                 };
@@ -404,7 +415,7 @@ fn loginConv(
                     data.authreq_responded = true;
                 }
 
-                password = allocator.dupeZ(u8, pass) catch {
+                password = allocator.dupeSentinel(u8, pass, 0) catch {
                     status = interop.pam.PAM_BUF_ERR;
                     break :set_credentials;
                 };
@@ -421,12 +432,21 @@ fn loginConv(
     return status;
 }
 
-fn getFreeDisplay() !u8 {
+fn getFreeDisplay(io: std.Io) !u8 {
     var buf: [15]u8 = undefined;
+    var sock_buf: [20]u8 = undefined;
     var i: u8 = 0;
     while (i < 200) : (i += 1) {
-        const xlock = try std.fmt.bufPrintZ(&buf, "/tmp/.X{d}-lock", .{i});
+        const xlock = try std.fmt.bufPrintSentinel(&buf, "/tmp/.X{d}-lock", .{i}, 0);
         if (interop.isError(std.posix.system.access(xlock.ptr, std.posix.F_OK))) break;
+        // a killed X server leaves its lock and socket; reuse the display only if we can remove them
+        const pid = getXPid(io, i) catch continue;
+        std.posix.kill(pid, @enumFromInt(0)) catch |e| if (e == error.ProcessNotFound) {
+            const sock = try std.fmt.bufPrint(&sock_buf, "/tmp/.X11-unix/X{d}", .{i});
+            std.Io.Dir.deleteFileAbsolute(io, sock) catch |err| if (err != error.FileNotFound) continue;
+            std.Io.Dir.deleteFileAbsolute(io, xlock) catch continue;
+            break;
+        };
     }
     return i;
 }
@@ -526,7 +546,7 @@ fn xauth(log_file: *LogFile, allocator: std.mem.Allocator, io: std.Io, display_n
         try log_file.reinit(io);
 
         var cmd_buffer: [1024]u8 = undefined;
-        const cmd_str = std.fmt.bufPrintZ(&cmd_buffer, "{s} add {s} . {s}", .{ options.xauth_cmd, display_name, magic_cookie }) catch std.process.exit(1);
+        const cmd_str = std.fmt.bufPrintSentinel(&cmd_buffer, "{s} add {s} . {s}", .{ options.xauth_cmd, display_name, magic_cookie }, 0) catch std.process.exit(1);
 
         try log_file.info(io, "auth/x11", "executing: {s} -c {s}", .{ shell, cmd_str });
         const args = [_:null]?[*:0]const u8{ shell, "-c", cmd_str };
@@ -557,12 +577,12 @@ fn executeX11Cmd(log_file: *LogFile, allocator: std.mem.Allocator, io: std.Io, s
     var xauth_buffer: [256]u8 = undefined;
 
     try log_file.info(io, "auth/x11", "getting free display", .{});
-    const display_num = try getFreeDisplay();
+    const display_num = try getFreeDisplay(io);
     var buf: [4]u8 = undefined;
     const display_name = try std.fmt.bufPrint(&buf, ":{d}", .{display_num});
     try log_file.info(io, "auth/x11", "got free display: {d}", .{display_num});
 
-    const shell_z = try allocator.dupeZ(u8, shell);
+    const shell_z = try allocator.dupeSentinel(u8, shell, 0);
     defer allocator.free(shell_z);
 
     try log_file.info(io, "auth/x11", "creating xauth file", .{});
@@ -572,7 +592,7 @@ fn executeX11Cmd(log_file: *LogFile, allocator: std.mem.Allocator, io: std.Io, s
     const pid = std.posix.system.fork();
     if (pid == 0) {
         var cmd_buffer: [1024]u8 = undefined;
-        const cmd_str = std.fmt.bufPrintZ(&cmd_buffer, "{s} {s} {s} -auth {s}", .{ options.x_cmd, display_name, vt, xauthority }) catch std.process.exit(1);
+        const cmd_str = std.fmt.bufPrintSentinel(&cmd_buffer, "{s} {s} {s} -auth {s}", .{ options.x_cmd, display_name, vt, xauthority }, 0) catch std.process.exit(1);
         try log_file.info(io, "auth/x11", "executing: {s} -c {s} -auth {s}", .{ shell, cmd_str, xauthority });
 
         const args = [_:null]?[*:0]const u8{ shell_z, "-c", cmd_str };
@@ -601,7 +621,7 @@ fn executeX11Cmd(log_file: *LogFile, allocator: std.mem.Allocator, io: std.Io, s
     xorg_pid = std.posix.system.fork();
     if (xorg_pid == 0) {
         var cmd_buffer: [1024]u8 = undefined;
-        const cmd_str = std.fmt.bufPrintZ(&cmd_buffer, "{s} {s} {s} {s}", .{ if (options.use_kmscon_vt) "kmscon-launch-gui" else "", options.setup_cmd, options.login_cmd orelse "", desktop_cmd }) catch std.process.exit(1);
+        const cmd_str = std.fmt.bufPrintSentinel(&cmd_buffer, "{s} {s} {s} {s}", .{ if (options.use_kmscon_vt) "kmscon-launch-gui" else "", options.setup_cmd, options.login_cmd orelse "", desktop_cmd }, 0) catch std.process.exit(1);
         try log_file.info(io, "auth/x11", "executing: {s} -c {s}", .{ shell, cmd_str });
 
         const args = [_:null]?[*:0]const u8{ shell_z, "-c", cmd_str };
@@ -652,11 +672,11 @@ fn executeCmd(global_log_file: *LogFile, allocator: std.mem.Allocator, io: std.I
     }
     defer if (maybe_log_file) |log_file| log_file.close(io);
 
-    const shell_z = try allocator.dupeZ(u8, shell);
+    const shell_z = try allocator.dupeSentinel(u8, shell, 0);
     defer allocator.free(shell_z);
 
     var cmd_buffer: [1024]u8 = undefined;
-    const cmd_str = try std.fmt.bufPrintZ(&cmd_buffer, "{s} {s} {s} {s}", .{ if (!is_terminal and options.use_kmscon_vt) "kmscon-launch-gui" else "", options.setup_cmd, options.login_cmd orelse "", exec_cmd orelse shell });
+    const cmd_str = try std.fmt.bufPrintSentinel(&cmd_buffer, "{s} {s} {s} {s}", .{ if (!is_terminal and options.use_kmscon_vt) "kmscon-launch-gui" else "", options.setup_cmd, options.login_cmd orelse "", exec_cmd orelse shell }, 0);
 
     try global_log_file.info(io, "auth/sys", "executing: {s} -c {s}", .{ shell, cmd_str });
     const args = [_:null]?[*:0]const u8{ shell_z, "-c", cmd_str };
@@ -705,7 +725,7 @@ fn addUtmpEntry(io: std.Io, entry: *Utmp, username: []const u8, pid: c_int) !voi
 
     // Get the TTY name (i.e. without the /dev/ prefix)
     var ttyname_buf: [@sizeOf(@TypeOf(entry.ut_line))]u8 = undefined;
-    _ = try std.fmt.bufPrintZ(&ttyname_buf, "{s}", .{tty_path["/dev/".len..]});
+    _ = try std.fmt.bufPrintSentinel(&ttyname_buf, "{s}", .{tty_path["/dev/".len..]}, 0);
 
     entry.ut_line = ttyname_buf;
     // Get the TTY ID (i.e. without the tty prefix) and truncate it to the size
@@ -713,7 +733,7 @@ fn addUtmpEntry(io: std.Io, entry: *Utmp, username: []const u8, pid: c_int) !voi
     entry.ut_id = ttyname_buf["tty".len..(@sizeOf(@TypeOf(entry.ut_id)) + "tty".len)].*;
 
     var username_buf: [@sizeOf(@TypeOf(entry.ut_user))]u8 = undefined;
-    _ = try std.fmt.bufPrintZ(&username_buf, "{s}", .{username});
+    _ = try std.fmt.bufPrintSentinel(&username_buf, "{s}", .{username}, 0);
 
     entry.ut_user = username_buf;
 

@@ -13,6 +13,8 @@ pub fn build(b: *std.Build) void {
 
     const fallback_uid_min = b.option(std.posix.uid_t, "fallback_uid_min", "Set the fallback minimum UID (default is 1000). This value gets embedded into the binary").?;
     const fallback_uid_max = b.option(std.posix.uid_t, "fallback_uid_max", "Set the fallback maximum UID (default is 60000). This value gets embedded into the binary").?;
+    const additional_system_headers = b.option([]std.Build.LazyPath, "additional_system_headers", "Additional system header paths for ziglua") orelse &.{};
+
     const build_options = b.addOptions();
     build_options.addOption(std.posix.uid_t, "fallback_uid_min", fallback_uid_min);
     build_options.addOption(std.posix.uid_t, "fallback_uid_max", fallback_uid_max);
@@ -25,12 +27,11 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .lang = .luajit,
+        .additional_system_headers = additional_system_headers,
     });
     mod.addImport("zlua", zlua.module("zlua"));
 
-    const translate_c = b.dependency("translate_c", .{
-        .target = target,
-    });
+    const translate_c = b.dependency("translate_c", .{});
 
     addCImport(b, mod, translate_c, target, optimize, "pam", "#include <security/pam_appl.h>");
     addCImport(b, mod, translate_c, target, optimize, "utmp", "#include <utmpx.h>");
